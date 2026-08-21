@@ -305,6 +305,139 @@ def test_normalize_grad(fn, B: int, T: int, H: int, D: int):
 
 
 @pytest.mark.parametrize(
+    ('fn', 'B', 'T', 'H', 'K', 'V', 'dtype'),
+    [
+        pytest.param(fn, 1, T, 2, K, V, dtype, id=f"{name}-T{T}-K{K}-V{V}-{dtype_name}")
+        for fn, name, T, K, V, dtype, dtype_name in [
+            (chunk_linear_attn, 'chunk', 95, 64, 80, torch.bfloat16, 'bf16'),
+            (fused_chunk_linear_attn, 'fused_chunk', 95, 64, 80, torch.float16, 'fp16'),
+            (chunk_linear_attn, 'chunk', 67, 128, 96, torch.float16, 'fp16'),
+            (fused_chunk_linear_attn, 'fused_chunk', 67, 128, 96, torch.bfloat16, 'bf16'),
+            (chunk_linear_attn, 'chunk', 35, 256, 128, torch.bfloat16, 'bf16'),
+            (fused_chunk_linear_attn, 'fused_chunk', 35, 256, 128, torch.float16, 'fp16'),
+        ]
+    ],
+)
+def test_normalize_low_precision(
+    fn,
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    eps = 0.01
+    q = (torch.randn((B, T, H, K), dtype=dtype, device=device).abs() * 0.1 + eps).requires_grad_()
+    k = (torch.randn((B, T, H, K), dtype=dtype, device=device).abs() * 0.1 + eps).requires_grad_()
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device).requires_grad_()
+    do = torch.randn_like(v)
+
+    ref, _ = naive_recurrent_linear_attn(q, k, v, normalize=True)
+    (ref * do).sum().backward()
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+
+    tri, _ = fn(q=q, k=k, v=v, normalize=True)
+    (tri * do).sum().backward()
+    tri_dq, q.grad = q.grad.clone(), None
+    tri_dk, k.grad = k.grad.clone(), None
+    tri_dv, v.grad = v.grad.clone(), None
+
+    assert_close('o', ref, tri, 0.02)
+    assert_close('dq', ref_dq, tri_dq, 0.02)
+    assert_close('dk', ref_dk, tri_dk, 0.02)
+    assert_close('dv', ref_dv, tri_dv, 0.02)
+
+
+@pytest.mark.parametrize(
+    ('fn', 'dtype', 'o_tol', 'dq_tol'),
+    [
+        pytest.param(fn, dtype, o_tol, dq_tol, id=f"{name}-{dtype_name}")
+        for fn, name in [
+            (chunk_linear_attn, 'chunk'),
+            (fused_chunk_linear_attn, 'fused_chunk'),
+        ]
+        for dtype, dtype_name, o_tol, dq_tol in [
+            (torch.float16, 'fp16', 0.04 if name == 'fused_chunk' else 0.02,
+             0.065 if name == 'fused_chunk' else 0.02),
+            (torch.bfloat16, 'bf16', 0.02, 0.02),
+        ]
+    ],
+)
+def test_normalize_varlen_low_precision(
+    fn,
+    dtype: torch.dtype,
+    o_tol: float,
+    dq_tol: float,
+):
+    torch.manual_seed(42)
+    eps = 0.01
+    cu_seqlens = torch.tensor([0, 31, 95, 191], dtype=torch.long, device=device)
+    q = (torch.randn((1, 191, 2, 128), dtype=dtype, device=device).abs() * 0.1 + eps).requires_grad_()
+    k = (torch.randn((1, 191, 2, 128), dtype=dtype, device=device).abs() * 0.1 + eps).requires_grad_()
+    v = torch.randn((1, 191, 2, 96), dtype=dtype, device=device).requires_grad_()
+    do = torch.randn_like(v)
+
+    ref = torch.cat([
+        naive_recurrent_linear_attn(q[:, bos:eos], k[:, bos:eos], v[:, bos:eos], normalize=True)[0]
+        for bos, eos in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist())
+    ], dim=1)
+    (ref * do).sum().backward()
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+
+    tri, _ = fn(q=q, k=k, v=v, normalize=True, cu_seqlens=cu_seqlens)
+    (tri * do).sum().backward()
+    tri_dq, q.grad = q.grad.clone(), None
+    tri_dk, k.grad = k.grad.clone(), None
+    tri_dv, v.grad = v.grad.clone(), None
+
+    assert_close('o', ref, tri, o_tol)
+    assert_close('dq', ref_dq, tri_dq, dq_tol)
+    assert_close('dk', ref_dk, tri_dk, 0.02)
+    assert_close('dv', ref_dv, tri_dv, 0.02)
+
+
+@pytest.mark.parametrize(
+    'fn',
+    [
+        pytest.param(chunk_linear_attn, id='chunk'),
+        pytest.param(fused_chunk_linear_attn, id='fused_chunk'),
+    ],
+)
+def test_normalize_noncontiguous_fallback(fn):
+    torch.manual_seed(42)
+    eps = 0.01
+    q = (torch.randn((1, 63, 2, 128), dtype=torch.bfloat16, device=device).abs() * 0.1 + eps)[..., ::2]
+    k = (torch.randn((1, 63, 2, 128), dtype=torch.bfloat16, device=device).abs() * 0.1 + eps)[..., ::2]
+    q.requires_grad_()
+    k.requires_grad_()
+    v = torch.randn((1, 63, 2, 96), dtype=torch.bfloat16, device=device)[..., ::2].requires_grad_()
+    do = torch.randn_like(v)
+
+    ref, _ = naive_recurrent_linear_attn(q, k, v, normalize=True)
+    (ref * do).sum().backward()
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+
+    tri, _ = fn(q=q, k=k, v=v, normalize=True)
+    (tri * do).sum().backward()
+    tri_dq, q.grad = q.grad.clone(), None
+    tri_dk, k.grad = k.grad.clone(), None
+    tri_dv, v.grad = v.grad.clone(), None
+
+    assert_close('o', ref, tri, 0.02)
+    assert_close('dq', ref_dq, tri_dq, 0.02)
+    assert_close('dk', ref_dk, tri_dk, 0.02)
+    assert_close('dv', ref_dv, tri_dv, 0.02)
+
+
+@pytest.mark.parametrize(
     ('fn', 'B', 'T', 'split', 'H', 'D'),
     [
         pytest.param(fn, 2, 256, 128, 4, 64, id=f"{name}-zinitgrad")
